@@ -189,8 +189,11 @@ def _safe_stdout():
 def main(argv=None):
     _safe_stdout()
 
+    args = sys.argv[1:] if argv is None else list(argv)
+    wants_json = "--json" in args
     use_colour = (
-        sys.stdout.isatty()
+        (not wants_json)
+        and sys.stdout.isatty()
         and "NO_COLOR" not in os.environ
         and _enable_windows_ansi()
     )

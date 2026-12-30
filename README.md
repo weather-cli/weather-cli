@@ -16,10 +16,12 @@ Built with Python's standard library only. Weather data comes from [Open-Meteo](
 - "Did you mean?" prompt when a name matches several places (Springfield, Paris, ...) or is misspelled
 - Current conditions plus a 1 to 7 day forecast, with sunrise and sunset times for each day
 - Optional air quality line (`--air`) with the AQI band and PM2.5, handy on smoky days
-- `--watch` mode that refreshes automatically, and keeps showing the last forecast if you go offline
+- `--watch` mode that refreshes automatically, with a live countdown bar, and keeps showing the last forecast if you go offline
 - Optional look back at the past 1 to 7 days, clearly labelled as past data
+- `--json` output for scripts and status bars
 - Metric (°C, km/h, mm) or imperial (°F, mph, in) units
 - Colour-coded temperatures, conditions, rain and wind
+- In interactive terminals, a small spinner shows while weather is loading
 - Colour switches off automatically when piped or when `NO_COLOR` is set
 - Works on macOS, Linux and Windows
 - No third-party dependencies
@@ -100,6 +102,7 @@ weather New York            # multi-word cities work without quotes
 weather Paris, Texas        # add a region or country after a comma
 weather Manchester -p       # forecast plus the past 3 days
 weather Manchester --air    # add current air quality
+weather London --json       # machine-readable JSON output
 weather London --watch      # keep refreshing until you press Ctrl+C
 ```
 
@@ -113,6 +116,7 @@ weather London --watch      # keep refreshing until you press Ctrl+C
 | `-a`, `--air` | Also show current air quality | US AQI with `-u imperial`, European AQI otherwise |
 | `-w`, `--watch` | Refresh the weather until you press Ctrl+C | |
 | `-e`, `--every MIN` | Minutes between refreshes (needs `--watch`) | 1 to 1440 (default 15) |
+| `--json` | Print machine-readable JSON instead of formatted text | |
 | `--privacy` / `--no-privacy` | Hide location names in output for this run | on/off (default off) |
 | `-h`, `--help` | Show help | |
 
@@ -130,6 +134,9 @@ weather London -w -e 5            # refresh every 5 minutes
 weather London -a                 # forecast plus current air quality
 weather London -a -u imperial     # air quality on the US scale
 weather London -a -w              # air quality refreshes along with the weather
+weather London --json             # JSON for scripts or status bars
+weather London --json --air       # JSON including air quality
+weather London --json --privacy   # JSON with the location name hidden
 ```
 
 ### Ambiguous and misspelled places
@@ -159,6 +166,8 @@ Press Enter for the first, type a number to pick another, or `q` to cancel. A mi
 Updated 14:32:07, refreshing every 15 min. Ctrl+C to quit.
 ```
 
+- While waiting for the next refresh, an interactive terminal shows a live countdown bar (`Next update in 14:59 [#####-------------------] (Ctrl+C to quit)`).
+- A small spinner is shown while the weather is being fetched or refreshed.
 - Open-Meteo refreshes its current conditions roughly every 15 minutes, so shorter intervals mostly re-fetch the same numbers. Please keep the interval reasonable, since the API is free.
 - If a refresh fails (for example your Wi-Fi drops), the last forecast stays on screen with a red warning, and it retries on schedule.
 - Your location is looked up once at the start, and so is any "Did you mean?" choice. For a saved location with stored coordinates, the saved coordinates are used without a geocoding lookup.
@@ -190,7 +199,7 @@ Air: Fair (European AQI 34), PM2.5 9 ug/m3
 - **The scale follows your units.** Metric shows the European AQI, imperial (`-u imperial`) shows the US AQI. The word is the band, the number is the index, and PM2.5 is the fine-particle concentration, which is the figure that rises on smoky days.
 - **The colour follows the band:** green for good, through yellow and red, to purple for the worst.
 - **It is modelled data, not a reading from a nearby station.** It comes from air-quality models with grid cells of about 11 km in Europe and about 45 km elsewhere, so it will not see a street-level pollution source. Use it as a general guide, and check your local air-quality service for health decisions.
-- **It costs one extra request.** If that request fails, the rest of the forecast still shows, with `Air: unavailable right now`.
+- **It costs one extra request.** If that request fails, the rest of the forecast still shows, with `Air: unavailable right now`. In `--json` mode, the `air` field reports `available: false`.
 - Pollen is not included.
 
 The bands, from the [Open-Meteo documentation](https://open-meteo.com/en/docs/air-quality-api):
@@ -221,6 +230,22 @@ Forecast
 Past days show the total rainfall that fell (mm or inches), because a rain *probability* only exists for future days. The limit is 7 days back.
 
 If you give a city and `-p` together, put the city first (`weather London -p 3`). Writing `weather -p London` makes the tool try to read "London" as the number of days.
+
+### JSON output
+
+Use `--json` when another program needs the weather data (scripts, status bars, tmux, etc.). The command prints one JSON object to stdout.
+
+```bash
+weather London --json
+weather London --json --air
+weather London --hourly --days 1 --json
+```
+
+- Daily JSON includes `location`, `units`, `mode`, `current`, and a `daily` array (each day is marked as `past` or `forecast`).
+- Hourly JSON includes `location`, `units`, `mode`, and an `hourly` array.
+- With `--air`, the object includes an `air` field (`available`, `scale`, `aqi`, `band`, `pm2_5`).
+- With `--privacy`, the location name is hidden in JSON output.
+- `--json` is a one-shot mode and cannot be combined with `--watch`.
 
 ## Configuration
 
@@ -329,8 +354,8 @@ weather-cli/
 2. `cli.py` parses arguments and asks `geocoding.py` for matching places. If the match is ambiguous and a person is at the keyboard, `picker.py` asks which one they meant. Prompts go to stderr, so they never mix into piped output.
 3. `forecast.py` fetches the weather from Open-Meteo in a single request, including each day's sunrise and sunset. When `-p` is used, it adds Open-Meteo's `past_days` parameter, so the past days come back at the start of the same daily data.
 4. With `--air`, `air.py` makes a second request to Open-Meteo's air-quality service and turns the result into one line. If that request fails, the line says so and nothing else is affected.
-5. `display.py` formats the result as plain text, with aligned columns, splitting the past days from the forecast.
-6. With `--watch`, `cli.py` repeats steps 3 to 5 on a timer, clearing the screen each time.
+5. `display.py` formats the result as plain text, with aligned columns, splitting the past days from the forecast. With `--json`, `cli.py` emits a machine-readable JSON object instead.
+6. With `--watch`, `cli.py` repeats steps 3 to 5 on a timer, clearing the screen each time. In an interactive terminal it shows a loading/refresh spinner and a live countdown bar between updates.
 
 ## Updating and uninstalling
 
@@ -363,6 +388,7 @@ For an editable install, do not move or delete the project folder, since the ins
 | `argument -p/--past: must be between 1 and 7` | `-p` only accepts 1 to 7 |
 | `argument -p/--past: 'London' is not a number` | Put the city before `-p`: `weather London -p` |
 | `--every only works together with --watch` | Add `--watch`: `weather London -w -e 5` |
+| `--json cannot be combined with --watch` | Use `--json` for a one-shot machine-readable output, or `--watch` for a live terminal view |
 | `--watch needs an interactive terminal` | Run it directly in a terminal, not through a pipe or redirect |
 | `Update failed ... Showing older data` | The refresh could not reach Open-Meteo. The old forecast is kept and it retries automatically |
 | `rain n/a` on a day | Open-Meteo had no rain figure for that day |

@@ -1,9 +1,12 @@
 import argparse
+import json
 import os
 import sys
+import threading
 import time
 
 from . import air, commands, config, forecast, geocoding, hourly, picker, places, privacy
+from .codes import describe as describe_code
 from .display import render
 
 UNITS = ("metric", "imperial")
@@ -84,6 +87,10 @@ def parse_args(argv=None, settings=None):
         "--privacy", action=argparse.BooleanOptionalAction, default=None,
         help="hide location names in the output for this run (--no-privacy turns it off)",
     )
+    p.add_argument(
+        "--json", action="store_true",
+        help="print machine-readable JSON instead of formatted text",
+    )
     p.add_argument("--name", metavar="NAME", help="name to use with 'weather save'")
     args = p.parse_args(argv)
     if args.every is not None and not args.watch:
@@ -92,6 +99,8 @@ def parse_args(argv=None, settings=None):
         p.error("--hourly cannot be combined with --past")
     if args.hourly and args.air:
         p.error("--air cannot be combined with --hourly")
+    if args.json and args.watch:
+        p.error("--json cannot be combined with --watch")
     if args.units is None:
         env = os.environ.get("WEATHER_UNITS", "").lower()
         args.units = env if env in UNITS else settings["units"]
@@ -172,6 +181,91 @@ def _message(error, args, loc=None):
     return privacy.scrub(text, privacy.secrets(args, loc))
 
 
+def _air_payload(loc, units):
+    scale = air.scale_for(units)
+    try:
+        data = air.fetch(loc, scale)
+        value = data.get("index")
+        return {
+            "available": value is not None,
+            "scale": scale,
+            "aqi": None if value is None else round(value),
+            "band": None if value is None else air.band(round(value), scale),
+            "pm2_5": data.get("pm25"),
+        }
+    except Exception:
+        return {"available": False, "scale": scale, "aqi": None, "band": None, "pm2_5": None, "error": "unavailable"}
+
+
+def _json_location(loc, args):
+    if args.privacy:
+        return {"name": privacy.PRIVATE_NAME}
+    return {
+        "name": loc.name,
+        "city": loc.city,
+        "region": loc.region,
+        "country": loc.country,
+        "latitude": loc.lat,
+        "longitude": loc.lon,
+    }
+
+
+def build_json(loc, args):
+    payload = {
+        "location": _json_location(loc, args),
+        "units": args.units,
+        "mode": "hourly" if args.hourly else "daily",
+    }
+    if args.hourly:
+        data = hourly.fetch(loc, args.days, args.units)
+        rows = hourly.hours(data, args.days)
+        payload["hourly"] = [
+            {
+                "time": row["when"].isoformat(),
+                "condition": None if row["code"] is None else describe_code(row["code"]),
+                "weather_code": row["code"],
+                "temperature": row["temp"],
+                "apparent_temperature": row["feels"],
+                "precipitation_probability": row["prob"],
+                "precipitation": row["amount"],
+                "wind_speed": row["wind"],
+            }
+            for row in rows
+        ]
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    data = forecast.fetch(loc, args.days, args.units, args.past)
+    cur = data["current"]
+    daily = data["daily"]
+    payload["current"] = {
+        "condition": describe_code(cur["weather_code"]),
+        "weather_code": cur["weather_code"],
+        "temperature": cur["temperature_2m"],
+        "apparent_temperature": cur["apparent_temperature"],
+        "wind_speed": cur["wind_speed_10m"],
+    }
+    if args.air:
+        payload["air"] = _air_payload(loc, args.units)
+
+    days = []
+    for i, date in enumerate(daily["time"]):
+        entry = {
+            "date": date,
+            "kind": "past" if i < args.past else "forecast",
+            "condition": describe_code(daily["weather_code"][i]),
+            "weather_code": daily["weather_code"][i],
+            "temperature_max": daily["temperature_2m_max"][i],
+            "temperature_min": daily["temperature_2m_min"][i],
+            "precipitation_probability_max": daily["precipitation_probability_max"][i],
+            "precipitation_sum": daily["precipitation_sum"][i],
+            "sunrise": daily["sunrise"][i] if "sunrise" in daily else None,
+            "sunset": daily["sunset"][i] if "sunset" in daily else None,
+        }
+        days.append(entry)
+    payload["daily"] = days
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 def build_report(loc, args):
     name = privacy.PRIVATE_NAME if args.privacy else loc.name
     if args.hourly:
@@ -186,29 +280,80 @@ def clear_screen():
     os.system("cls" if os.name == "nt" else "clear")
 
 
+def _status_tty():
+    return sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+
+
+def show_spinner(label):
+    if not _status_tty():
+        return lambda: None
+    stop = threading.Event()
+    frames = "|/-\\"
+
+    def spin():
+        i = 0
+        while not stop.wait(0.1):
+            sys.stderr.write(f"\r{frames[i % len(frames)]} {label}")
+            sys.stderr.flush()
+            i += 1
+        sys.stderr.write("\r" + " " * (len(label) + 4) + "\r")
+        sys.stderr.flush()
+
+    thread = threading.Thread(target=spin, daemon=True)
+    thread.start()
+
+    def done():
+        stop.set()
+        thread.join()
+
+    return done
+
+
+def _countdown(wait, every):
+    if not _status_tty():
+        time.sleep(wait)
+        return
+    width = 24
+    for elapsed in range(wait):
+        left = wait - elapsed
+        filled = (elapsed * width) // wait
+        bar = "#" * filled + "-" * (width - filled)
+        mins, secs = divmod(left, 60)
+        msg = f"Next update in {mins:02d}:{secs:02d} [{bar}]  (Ctrl+C to quit)"
+        sys.stderr.write("\r" + msg)
+        sys.stderr.flush()
+        time.sleep(1)
+    sys.stderr.write("\r" + " " * 70 + "\r")
+    sys.stderr.flush()
+
+
 def watch(loc, args, out):
     wait = args.every * 60
     last = None
     while True:
         error = None
+        stop = show_spinner("Refreshing weather..." if last else "Loading weather...")
         try:
             last = build_report(loc, args)
         except Exception as e:
             if last is None:
+                stop()
                 sys.exit(f"Error: {_message(e, args, loc)}")
             error = " ".join(_message(e, args, loc).split())
+        finally:
+            stop()
 
         stamp = time.strftime("%H:%M:%S")
         if error:
-            footer = (f"Update failed at {stamp} ({error}). Showing older data, "
+            status = (f"Update failed at {stamp} ({error}). Showing older data, "
                       f"retrying in {args.every} min. Ctrl+C to quit.")
         else:
-            footer = (f"Updated {stamp}, refreshing every {args.every} min. "
+            status = (f"Updated {stamp}, refreshing every {args.every} min. "
                       "Ctrl+C to quit.")
 
         clear_screen()
-        out(last + "\n" + footer)
-        time.sleep(wait)
+        out(last + "\n" + status)
+        _countdown(wait, args.every)
 
 
 def main(argv=None, out=print):
@@ -225,11 +370,20 @@ def main(argv=None, out=print):
             return
         if args.watch and not sys.stdout.isatty():
             sys.exit("Error: --watch needs an interactive terminal, not piped output.")
-        loc = resolve_location(args.place, settings, args.privacy)
+        stop = show_spinner("Finding location...")
+        try:
+            loc = resolve_location(args.place, settings, args.privacy)
+        finally:
+            stop()
         if args.watch:
             watch(loc, args, out)
         else:
-            out(build_report(loc, args))
+            stop = show_spinner("Loading weather...")
+            try:
+                report = build_json(loc, args) if args.json else build_report(loc, args)
+            finally:
+                stop()
+            out(report)
     except KeyboardInterrupt:
         print(file=sys.stderr)
         sys.exit(130)
